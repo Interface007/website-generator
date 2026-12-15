@@ -16,7 +16,7 @@ from pathlib import Path
 from contextlib import suppress
 from urllib.parse import urlparse
 
-from .audio_base import TTSProvider
+from .audio_base import TTSProvider, synthesize_chapters
 
 _SPEECHSDK_IMPORT = "azure.cognitiveservices.speech"
 
@@ -125,14 +125,18 @@ class AzureSpeechSdkProvider(TTSProvider):
 
     def __init__(self, key: str, region: str | None = None, endpoint: str | None = None,
                  voices: dict[str, str] | None = None, output_format: str = "riff-24khz-16bit-mono-pcm",
-                 timeout: int = 60, log=None, debug: bool = False,
-                 fallback_voices: dict[str, str] | None = None):
+                 timeout: int = 300, log=None, debug: bool = False,
+                 fallback_voices: dict[str, str] | None = None,
+                 min_progress_bytes: int = 10 * 1024):
         super().__init__(voices, log, debug)
         self.key = key or ""
         self.region = region or ""
         self.endpoint = endpoint or ""
         self.output_format = output_format
+        # Stall window in seconds: abort only if less than
+        # ``min_progress_bytes`` of audio arrived within one window.
         self.timeout = timeout
+        self.min_progress_bytes = min_progress_bytes
         self.fallback_voices = fallback_voices or {}
         self._speechsdk = None
 
@@ -227,6 +231,35 @@ class AzureSpeechSdkProvider(TTSProvider):
         self.log(f"  Azure Speech SDK: primary voice {voice!r} failed — retrying with fallback voice {fallback_voice!r}.")
         return self._synthesize_once(speechsdk, text, fallback_voice, wav_path)
 
+    def synthesize_chapters_wav(self, chapters, lang: str, wav_path: Path) -> bool:
+        """Chapter-wise synthesis with one consistent voice per article: if
+        any chapter fails with the primary voice, the whole article is redone
+        with the fallback voice (never a mix of two voices)."""
+        voice = self.voices.get(lang)
+        if not voice:
+            return False
+        speechsdk = self._sdk()
+        if speechsdk is None:
+            self.log("  Azure Speech SDK: package 'azure-cognitiveservices-speech' is not installed.")
+            return False
+
+        def _run(selected_voice: str) -> bool:
+            return synthesize_chapters(
+                lambda text, part: self._synthesize_once(speechsdk, text, selected_voice, part),
+                chapters, wav_path, self.log,
+            )
+
+        if _run(voice):
+            return True
+        fallback_voice = self.fallback_voices.get(lang)
+        if not fallback_voice or fallback_voice == voice:
+            return False
+        self.log(
+            f"  Azure Speech SDK: primary voice {voice!r} failed — redoing all chapters "
+            f"with fallback voice {fallback_voice!r}."
+        )
+        return _run(fallback_voice)
+
     def _synthesize_once(self, speechsdk, text: str, voice: str, wav_path: Path) -> bool:
         """One synthesis attempt with a specific voice. Returns success/failure;
         never raises (external-call errors are logged and turned into False)."""
@@ -266,33 +299,34 @@ class AzureSpeechSdkProvider(TTSProvider):
             # Explicit start marker for the external call, so a hang shows up
             # in the log as a start with no matching end/timeout line yet.
             self.log(f"  Azure Speech SDK: call started (endpoint={self._sdk_endpoint() or self.region}, voice={voice}).")
-            # self.timeout was previously configured but never enforced, so a
-            # stuck WebSocket call (no error, no data) blocked the whole build
-            # indefinitely. Run the blocking call in a worker thread and give
-            # up after ``self.timeout`` seconds instead of waiting forever.
+            # Run the blocking call in a worker thread so a stuck WebSocket
+            # call (no error, no data) cannot block the build forever.
             # Do NOT use the executor as a context manager: its __exit__ calls
             # shutdown(wait=True), which would itself block on the hung thread.
             pool = ThreadPoolExecutor(max_workers=1)
             future = pool.submit(synthesizer.speak_ssml_async(self._ssml(voice, text)).get)
-            # Poll in short slices instead of one blind wait so a heartbeat
-            # with live progress (server responded? bytes streaming?) reaches
-            # the log well before the final timeout — the outer publish
-            # script's 30s heartbeat has no visibility into this at all.
-            waited = 0.0
-            heartbeat_interval = 30.0
+            # Stall watchdog instead of a hard deadline: a long synthesis that
+            # keeps streaming audio is never cut off. Only when a full
+            # ``self.timeout`` window passes with less than
+            # ``self.min_progress_bytes`` of new audio is the call abandoned.
+            # Polling in short slices also gives a live progress heartbeat.
+            heartbeat_interval = min(30.0, float(self.timeout))
+            window_started = started
+            window_bytes = 0
             while True:
-                remaining = self.timeout - waited
-                if remaining <= 0:
-                    raise FutureTimeoutError()
                 try:
-                    result = future.result(timeout=min(heartbeat_interval, remaining))
+                    result = future.result(timeout=heartbeat_interval)
                     break
                 except FutureTimeoutError:
-                    waited = time.monotonic() - started
-                    if waited >= self.timeout:
-                        raise
+                    now = time.monotonic()
+                    if now - window_started >= self.timeout:
+                        grown = progress["bytes"] - window_bytes
+                        if grown < self.min_progress_bytes:
+                            raise
+                        window_started = now
+                        window_bytes = progress["bytes"]
                     self.log(
-                        f"  Azure Speech SDK: still waiting after {waited:.0f}s "
+                        f"  Azure Speech SDK: still waiting after {now - started:.0f}s "
                         f"(server responded: {progress['started_at'] is not None}, "
                         f"bytes received: {progress['bytes']}) ..."
                     )
@@ -300,8 +334,8 @@ class AzureSpeechSdkProvider(TTSProvider):
         except FutureTimeoutError:
             elapsed = time.monotonic() - started
             self.log(
-                f"  Azure Speech SDK: synthesis TIMED OUT after {elapsed:.0f}s "
-                f"(timeout={self.timeout}s, text length={len(text)} chars, voice={voice}, "
+                f"  Azure Speech SDK: synthesis STALLED after {elapsed:.0f}s "
+                f"(less than {self.min_progress_bytes} bytes within {self.timeout}s, text length={len(text)} chars, voice={voice}, "
                 f"server responded: {progress['started_at'] is not None}, "
                 f"bytes received: {progress['bytes']}) — skipping."
             )

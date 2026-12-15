@@ -78,6 +78,7 @@ from ..audio import (
     PiperProvider,
     TTSProvider,
     generate_article_audio,
+    markdown_to_speech_chapters,
     markdown_to_speech_text,
 )
 from ..config import BuildContext
@@ -241,7 +242,10 @@ def _build_provider(ctx: BuildContext, audio_opts: dict, debug: bool) -> TTSProv
             endpoint=az.get("endpoint"),
             voices=az.get("voices") or {},
             output_format=az.get("output_format", "riff-24khz-16bit-mono-pcm"),
-            timeout=int(az.get("timeout", 60)),
+            # Stall window: abort only when less than min_progress_bytes of
+            # audio arrived within ``timeout`` seconds.
+            timeout=int(az.get("timeout", 300)),
+            min_progress_bytes=int(az.get("min_progress_bytes", 10 * 1024)),
             log=log_ts,
             debug=debug,
             fallback_voices=az.get("voices_fallback") or {},
@@ -285,11 +289,16 @@ def _build_audio_map(
     batch_size = audio_opts.get("batch_size")
     if batch_size is not None:
         batch_size = int(batch_size)
+    # One TTS request per chapter (split at headings), merged afterwards.
+    split_chapters = bool(audio_opts.get("split_chapters", True))
     items = [
         AudioItem(
             slug=article.output_file_name.removesuffix(".html"),
             lang=_normalize_language(article.language),
             text=markdown_to_speech_text(article.title, article.body),
+            chapters=markdown_to_speech_chapters(article.title, article.body)
+            if split_chapters
+            else None,
         )
         for article in articles
     ]

@@ -566,3 +566,162 @@ class TestAzureSpeechSdkProvider:
         out = tmp_path / "out.wav"
         assert provider.synthesize_wav("Hallo", "de", out) is True
         assert out.read_bytes() == payload
+
+
+class TestChapters:
+    BODY = (
+        "Intro paragraph " + "a" * 250 + "\n\n"
+        "## First chapter\n\n" + "b" * 250 + "\n\n"
+        "```\n# not a heading\n```\n\n"
+        "## Tiny\n\n### Sub\n\n" + "c" * 250 + "\n"
+    )
+
+    def test_split_at_headings_and_merge_short_chunks(self):
+        from sitegen.audio import markdown_to_speech_chapters
+
+        chapters = markdown_to_speech_chapters("Title", self.BODY)
+        assert len(chapters) == 3
+        assert chapters[0].startswith("Title.\n\nIntro paragraph")
+        assert chapters[1].startswith("First chapter.")
+        assert "not a heading" not in "".join(chapters)
+        # "Tiny" alone is too short -> merged with "Sub".
+        assert chapters[2].startswith("Tiny.\n\nSub.")
+
+    def test_no_headings_single_chapter(self):
+        from sitegen.audio import markdown_to_speech_chapters
+
+        assert markdown_to_speech_chapters("T", "just text") == ["T.\n\njust text"]
+
+    def test_full_text_unchanged_for_cache_key(self):
+        assert markdown_to_speech_text("Title", "## H\n\nBody") == "Title.\n\nH.\nBody"
+
+    def test_chapters_synthesized_and_merged(self, tmp_path):
+        provider = FakeProvider({"de": "v"}, seconds=1.0)
+        item = AudioItem("art", "de", "full", chapters=["one", "two", "three"])
+        res = generate_article_audio([item], audio_dir=tmp_path, url_prefix="/a",
+                                     provider=provider, fmt="wav")
+        assert provider.synth_calls == ["art.part001", "art.part002", "art.part003"]
+        # 3 x 1s + 2 x 0.7s pause.
+        assert res["art"].duration_sec == 4
+        assert sorted(p.name for p in tmp_path.glob("*.wav")) == ["art.wav"]
+
+    def test_failed_chapter_fails_article_without_leftovers(self, tmp_path):
+        class FailSecond(FakeProvider):
+            def synthesize_wav(self, text, lang, wav_path):
+                if text == "two":
+                    return False
+                return super().synthesize_wav(text, lang, wav_path)
+
+        provider = FailSecond({"de": "v"})
+        item = AudioItem("art", "de", "full", chapters=["one", "two"])
+        res = generate_article_audio([item], audio_dir=tmp_path, url_prefix="/a",
+                                     provider=provider, fmt="wav")
+        assert res == {}
+        assert list(tmp_path.glob("*.wav")) == []
+
+    def test_concat_rejects_format_mismatch(self, tmp_path):
+        import pytest
+        from sitegen.audio import concat_wavs
+
+        _write_wav(tmp_path / "a.wav", 1.0, rate=8000)
+        _write_wav(tmp_path / "b.wav", 1.0, rate=16000)
+        with pytest.raises(ValueError):
+            concat_wavs([tmp_path / "a.wav", tmp_path / "b.wav"], tmp_path / "out.wav")
+
+
+class TestAzureSdkChaptersAndWatchdog:
+    def _provider(self, monkeypatch, outcomes, **kwargs):
+        """SDK provider whose single attempts are scripted per voice."""
+        provider = AzureSpeechSdkProvider(
+            "k", region="we", voices={"de": "primary"}, fallback_voices={"de": "fallback"}, **kwargs
+        )
+        monkeypatch.setattr(provider, "_sdk", lambda: object())
+        calls = []
+
+        def fake_once(_sdk, text, voice, wav_path):
+            calls.append((voice, text))
+            ok = outcomes(voice, text)
+            if ok:
+                _write_wav(wav_path, 1.0)
+            return ok
+
+        monkeypatch.setattr(provider, "_synthesize_once", fake_once)
+        return provider, calls
+
+    def test_fallback_redoes_all_chapters_with_one_voice(self, tmp_path, monkeypatch):
+        provider, calls = self._provider(
+            monkeypatch, lambda voice, text: not (voice == "primary" and text == "two")
+        )
+        assert provider.synthesize_chapters_wav(["one", "two"], "de", tmp_path / "x.wav") is True
+        assert calls == [("primary", "one"), ("primary", "two"), ("fallback", "one"), ("fallback", "two")]
+
+    def _sdk_with_stream(self, chunks, interval):
+        """Fake SDK whose synthesis emits ``chunks`` (bytes sizes) every
+        ``interval`` seconds via the synthesizing event, then completes."""
+        import threading
+        import time as _time
+        import types
+
+        class Event:
+            def __init__(self):
+                self.handlers = []
+
+            def connect(self, handler):
+                self.handlers.append(handler)
+
+        class FakeSdk:
+            class ResultReason:
+                SynthesizingAudioCompleted = object()
+                Canceled = object()
+
+            class SpeechSynthesisOutputFormat:
+                Riff24Khz16BitMonoPcm = object()
+
+            class audio:
+                class AudioOutputConfig:
+                    def __init__(self, filename):
+                        self.filename = filename
+
+            class SpeechConfig:
+                def __init__(self, **kwargs):
+                    pass
+
+                def set_speech_synthesis_output_format(self, _f):
+                    pass
+
+            class SpeechSynthesizer:
+                def __init__(self, speech_config, audio_config):
+                    self.audio_config = audio_config
+                    self.synthesis_started = Event()
+                    self.synthesizing = Event()
+
+                def speak_ssml_async(self, _ssml):
+                    synth = self
+
+                    def get():
+                        for size in chunks:
+                            _time.sleep(interval)
+                            evt = types.SimpleNamespace(result=types.SimpleNamespace(audio_data=b"\0" * size))
+                            for h in synth.synthesizing.handlers:
+                                h(evt)
+                        _write_wav(Path(synth.audio_config.filename), 0.1)
+                        return types.SimpleNamespace(reason=FakeSdk.ResultReason.SynthesizingAudioCompleted)
+
+                    return types.SimpleNamespace(get=get)
+
+        return FakeSdk
+
+    def test_long_synthesis_with_progress_is_not_aborted(self, tmp_path, monkeypatch):
+        sdk = self._sdk_with_stream([20000] * 6, interval=0.5)  # 3s total, window 1s
+        monkeypatch.setattr("sitegen.audio_azure_sdk._load_speechsdk", lambda: sdk)
+        provider = AzureSpeechSdkProvider("k", region="we", voices={"de": "de-DE-X"}, timeout=1)
+        assert provider.synthesize_wav("Hallo", "de", tmp_path / "o.wav") is True
+
+    def test_stalled_synthesis_is_aborted(self, tmp_path, monkeypatch):
+        logs = []
+        sdk = self._sdk_with_stream([100] * 4, interval=0.6)  # < 10 KB per 1s window
+        monkeypatch.setattr("sitegen.audio_azure_sdk._load_speechsdk", lambda: sdk)
+        provider = AzureSpeechSdkProvider("k", region="we", voices={"de": "de-DE-X"}, timeout=1,
+                                          log=logs.append)
+        assert provider.synthesize_wav("Hallo", "de", tmp_path / "o.wav") is False
+        assert any("STALLED" in line for line in logs)

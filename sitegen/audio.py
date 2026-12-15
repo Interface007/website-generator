@@ -36,7 +36,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable
 
-from .audio_base import TTSProvider
+from .audio_base import TTSProvider, concat_wavs, synthesize_chapters  # noqa: F401 (re-export)
 from .audio_azure_http import AZURE_DEFAULT_OUTPUT_FORMAT, AzureSpeechProvider
 from .audio_azure_sdk import AzureSpeechSdkProvider
 from .audio_piper import PiperProvider
@@ -75,13 +75,75 @@ def _latex_cmd(match: re.Match) -> str:
     return _LATEX_SYMBOLS.get(name, name)
 
 
+def _normalize_markdown(body_markdown: str) -> str:
+    """Unify line endings and drop code blocks (they may contain '#' lines
+    that must not count as headings)."""
+    text = body_markdown.replace("\r\n", "\n").replace("\r", "\n")
+    return _CODE_FENCE_RE.sub("", text)
+
+
+def _spoken_title(title: str) -> str:
+    title = title.strip()
+    return title if not title or title[-1:] in ".!?:" else title + "."
+
+
 def markdown_to_speech_text(title: str, body_markdown: str) -> str:
     """Reduce an article's Markdown body to clean prose suitable for TTS.
 
     Code blocks, images, tables, rules and markup are dropped; links and
     headings keep their text. The title is spoken first."""
-    text = body_markdown.replace("\r\n", "\n").replace("\r", "\n")
-    text = _CODE_FENCE_RE.sub("", text)
+    text = _clean_markdown(_normalize_markdown(body_markdown))
+    spoken_title = _spoken_title(title)
+    if spoken_title:
+        return f"{spoken_title}\n\n{text}" if text else spoken_title
+    return text
+
+
+# Chapters shorter than this (e.g. a heading directly followed by a
+# sub-heading) are merged into the next chapter instead of costing an extra
+# synthesis call.
+MIN_CHAPTER_CHARS = 200
+
+
+def markdown_to_speech_chapters(title: str, body_markdown: str,
+                                min_chars: int = MIN_CHAPTER_CHARS) -> list[str]:
+    """Split an article at its Markdown headings into speech-ready chapters.
+
+    Each chapter is cleaned like :func:`markdown_to_speech_text`; the title
+    opens the first chapter. Synthesizing chapter by chapter keeps every TTS
+    request short (the Speech service cancels very long single requests)."""
+    text = _normalize_markdown(body_markdown)
+    starts = [m.start() for m in _HEADING_RE.finditer(text)]
+    bounds = [0, *[s for s in starts if s > 0], len(text)]
+    raw_chunks = [text[a:b] for a, b in zip(bounds, bounds[1:])]
+
+    chapters: list[str] = []
+    pending = ""
+    for chunk in raw_chunks:
+        cleaned = _clean_markdown(chunk)
+        if not cleaned:
+            continue
+        pending = f"{pending}\n\n{cleaned}" if pending else cleaned
+        if len(pending) >= min_chars:
+            chapters.append(pending)
+            pending = ""
+    if pending:
+        if chapters:
+            chapters[-1] = f"{chapters[-1]}\n\n{pending}"
+        else:
+            chapters.append(pending)
+
+    spoken_title = _spoken_title(title)
+    if spoken_title:
+        if chapters:
+            chapters[0] = f"{spoken_title}\n\n{chapters[0]}"
+        else:
+            chapters = [spoken_title]
+    return chapters
+
+
+def _clean_markdown(text: str) -> str:
+    """Markdown fragment (code blocks already removed) -> plain speech text."""
     text = _IMAGE_RE.sub("", text)
     text = _LINK_RE.sub(r"\1", text)
 
@@ -103,13 +165,7 @@ def markdown_to_speech_text(title: str, body_markdown: str) -> str:
     text = text.replace("{,}", ",").replace("{", "").replace("}", "")
     text = _PIPE_RE.sub(" ", text)
     text = re.sub(r"[ \t]+", " ", text)
-    text = re.sub(r"\n{3,}", "\n\n", text).strip()
-
-    title = title.strip()
-    if title:
-        spoken_title = title if title[-1:] in ".!?:" else title + "."
-        return f"{spoken_title}\n\n{text}" if text else spoken_title
-    return text
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
 # -- ffmpeg WAV -> MP3 ----------------------------------------------------
@@ -148,7 +204,28 @@ def wav_duration_seconds(wav_path: Path) -> float:
 class AudioItem:
     slug: str
     lang: str
+    # Full speech text: the cache key (unchanged by chapter splitting, so
+    # existing audio is not re-synthesized).
     text: str
+    # Optional chapter split of ``text``; synthesized one request per chapter
+    # and merged into one file. ``None``/one entry -> single request.
+    chapters: list[str] | None = None
+
+
+def _synthesize_item(provider: TTSProvider, item: AudioItem, wav_path: Path,
+                     log: Callable[[str], None]) -> bool:
+    """One WAV for ``item``: chapter-wise when it has several chapters."""
+    chapters = [c for c in (item.chapters or []) if c.strip()]
+    if len(chapters) <= 1:
+        return provider.synthesize_wav(item.text, item.lang, wav_path)
+    log(f"  {len(chapters)} chapters.")
+    chapter_synth = getattr(provider, "synthesize_chapters_wav", None)
+    if chapter_synth is not None:
+        return chapter_synth(chapters, item.lang, wav_path)
+    # Duck-typed providers without chapter support.
+    return synthesize_chapters(
+        lambda text, part: provider.synthesize_wav(text, item.lang, part), chapters, wav_path, log
+    )
 
 
 @dataclass
@@ -256,7 +333,7 @@ def generate_article_audio(
         log(f"Audio: {item.slug} ({len(item.text)} chars) ...")
         item_started = time.monotonic()
         wav_path = audio_dir / f"{item.slug}.wav"
-        if not provider.synthesize_wav(item.text, item.lang, wav_path):
+        if not _synthesize_item(provider, item, wav_path, log):
             log(f"Audio: {item.slug} failed after {time.monotonic() - item_started:.1f}s")
             log(f"WARNING: {provider.name} synthesis failed for {item.slug} — skipping audio.")
             skipped += 1
