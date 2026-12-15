@@ -19,8 +19,8 @@ text into speech. Providers ship in separate modules and are re-exported here:
 Everything degrades gracefully: a missing/misconfigured provider (no Piper
 binary, no Azure key, missing voice, …) is reported clearly and the audio is
 skipped — the build continues. Generation is cached by content hash (text +
-provider + voice + format), so a daily run only synthesizes new or changed
-articles.
+provider + format; the voice is deliberately excluded, so a voice change
+keeps existing audio), so a daily run only synthesizes new or changed articles.
 """
 
 from __future__ import annotations
@@ -234,12 +234,47 @@ class AudioResult:
     duration_sec: int
 
 
-def _content_hash(text: str, provider: str, voice_id: str, fmt: str) -> str:
+def _content_hash(text: str, provider: str, fmt: str) -> str:
+    """Cache key: text + provider + format. The voice is deliberately NOT
+    part of it, so changing the configured voice keeps existing audio."""
+    digest = hashlib.sha256()
+    for part in ("v2", text, provider, fmt):
+        digest.update(part.encode("utf-8"))
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def _legacy_content_hash(text: str, provider: str, voice_id: str, fmt: str) -> str:
+    """Pre-1.0.7 cache key, which also included the voice."""
     digest = hashlib.sha256()
     for part in (text, provider, voice_id, fmt):
         digest.update(part.encode("utf-8"))
         digest.update(b"\0")
     return digest.hexdigest()
+
+
+def _known_voices(provider: TTSProvider, lang: str) -> list[str]:
+    """Every voice the provider is configured with for ``lang`` (primary and
+    fallback): candidates for matching legacy cache entries."""
+    voices = [provider.voice_id(lang)]
+    fallback = (getattr(provider, "fallback_voices", None) or {}).get(lang)
+    if fallback:
+        voices.append(str(fallback))
+    return [v for v in dict.fromkeys(voices) if v]
+
+
+def _cache_hit(cached: dict | None, digest: str, item: "AudioItem", provider: TTSProvider, fmt: str) -> bool:
+    """True if ``cached`` belongs to the current text: by the current key, or
+    by a legacy (voice-including) key for any configured voice."""
+    if not cached:
+        return False
+    stored = cached.get("hash")
+    if stored == digest:
+        return True
+    return any(
+        stored == _legacy_content_hash(item.text, provider.name, voice, fmt)
+        for voice in _known_voices(provider, item.lang)
+    )
 
 
 def generate_article_audio(
@@ -309,14 +344,15 @@ def generate_article_audio(
             skipped += 1
             continue
 
-        digest = _content_hash(item.text, provider.name, provider.voice_id(item.lang), ext)
+        digest = _content_hash(item.text, provider.name, ext)
         target = audio_dir / f"{item.slug}.{ext}"
         url = f"{url_prefix}/{item.slug}.{ext}"
 
         cached = cache.get(item.slug)
-        if cached and cached.get("hash") == digest and target.is_file():
+        if _cache_hit(cached, digest, item, provider, ext) and target.is_file():
             results[item.slug] = AudioResult(url=url, duration_sec=int(cached["duration"]))
-            new_cache[item.slug] = cached
+            # Rewrite legacy entries with the voice-independent key.
+            new_cache[item.slug] = {**cached, "hash": digest}
             reused += 1
             continue
 
@@ -326,6 +362,9 @@ def generate_article_audio(
         # are unaffected so their URLs stay in the manifest.
         if batch_size is not None and generated >= batch_size:
             deferred += 1
+            # Keep the old entry so a deferred item is not forgotten.
+            if cached:
+                new_cache[item.slug] = cached
             continue
 
         # Progress logging per article (STORY 2026-07-15-003): name before the
@@ -359,7 +398,7 @@ def generate_article_audio(
                 target.unlink(missing_ok=True)
                 target = audio_dir / f"{item.slug}.wav"
                 url = f"{url_prefix}/{item.slug}.wav"
-                digest = _content_hash(item.text, provider.name, provider.voice_id(item.lang), "wav")
+                digest = _content_hash(item.text, provider.name, "wav")
         else:
             wav_path.replace(target)
 

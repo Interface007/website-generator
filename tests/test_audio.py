@@ -725,3 +725,50 @@ class TestAzureSdkChaptersAndWatchdog:
                                           log=logs.append)
         assert provider.synthesize_wav("Hallo", "de", tmp_path / "o.wav") is False
         assert any("STALLED" in line for line in logs)
+
+
+class TestVoiceIndependentCache:
+    def _items(self):
+        return [AudioItem("article-de", "de", "Hallo Welt")]
+
+    def test_voice_change_keeps_audio(self, tmp_path):
+        generate_article_audio(self._items(), audio_dir=tmp_path, url_prefix="/a",
+                               provider=FakeProvider({"de": "de-DE-Mia:MAI-Voice-2.1"}), fmt="wav")
+        p2 = FakeProvider({"de": "de-DE-Seraphina:DragonHDLatestNeural"})
+        res = generate_article_audio(self._items(), audio_dir=tmp_path, url_prefix="/a", provider=p2, fmt="wav")
+        assert p2.synth_calls == [] and "article-de" in res
+
+    def test_legacy_entry_matched_via_fallback_voice_and_migrated(self, tmp_path):
+        from sitegen.audio import _content_hash, _legacy_content_hash
+
+        _write_wav(tmp_path / "article-de.wav", 3.0)
+        legacy = _legacy_content_hash("Hallo Welt", "fake", "de-DE-Mia:MAI-Voice-2.1", "wav")
+        (tmp_path / "audio-index.json").write_text(
+            json.dumps({"article-de": {"hash": legacy, "duration": 3}}), encoding="utf-8")
+        provider = FakeProvider({"de": "de-DE-Seraphina:DragonHDLatestNeural"})
+        provider.fallback_voices = {"de": "de-DE-Mia:MAI-Voice-2.1"}
+        res = generate_article_audio(self._items(), audio_dir=tmp_path, url_prefix="/a",
+                                     provider=provider, fmt="wav")
+        assert provider.synth_calls == [] and res["article-de"].duration_sec == 3
+        index = json.loads((tmp_path / "audio-index.json").read_text(encoding="utf-8"))
+        assert index["article-de"]["hash"] == _content_hash("Hallo Welt", "fake", "wav")
+
+    def test_legacy_entry_with_unknown_voice_regenerates(self, tmp_path):
+        from sitegen.audio import _legacy_content_hash
+
+        _write_wav(tmp_path / "article-de.wav", 3.0)
+        legacy = _legacy_content_hash("Hallo Welt", "fake", "some-other-voice", "wav")
+        (tmp_path / "audio-index.json").write_text(
+            json.dumps({"article-de": {"hash": legacy, "duration": 3}}), encoding="utf-8")
+        provider = FakeProvider({"de": "de-DE-Seraphina:DragonHDLatestNeural"})
+        generate_article_audio(self._items(), audio_dir=tmp_path, url_prefix="/a", provider=provider, fmt="wav")
+        assert provider.synth_calls == ["article-de"]
+
+    def test_deferred_item_keeps_cache_entry(self, tmp_path):
+        items = [AudioItem("a", "de", "x"), AudioItem("b", "de", "y")]
+        (tmp_path / "audio-index.json").write_text(
+            json.dumps({"b": {"hash": "old", "duration": 9}}), encoding="utf-8")
+        generate_article_audio(items, audio_dir=tmp_path, url_prefix="/a",
+                               provider=FakeProvider({"de": "v"}), fmt="wav", batch_size=1)
+        index = json.loads((tmp_path / "audio-index.json").read_text(encoding="utf-8"))
+        assert index["b"] == {"hash": "old", "duration": 9}
